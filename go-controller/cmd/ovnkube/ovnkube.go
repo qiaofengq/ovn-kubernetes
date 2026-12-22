@@ -575,7 +575,7 @@ func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util
 			defer cancel()
 			defer wg.Done()
 
-			if config.Kubernetes.Token == "" {
+			if config.Kubernetes.Token == "" && config.Kubernetes.TokenFile == "" {
 				nodeErr = fmt.Errorf("cannot initialize node without service account 'token'. Please provide one with --k8s-token argument")
 				return
 			}
