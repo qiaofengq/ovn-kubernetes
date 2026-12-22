@@ -133,11 +133,23 @@ ovs_user_id=${OVS_USER_ID:-""}
 # ovs options
 ovs_options=${OVS_OPTIONS:-""}
 
-if [[ -f /var/run/secrets/kubernetes.io/serviceaccount/token ]]; then
-  k8s_token=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
-else
-  k8s_token=${K8S_TOKEN}
-fi
+# Reuse mounted tokens so clients can observe rotation. Environment-only tokens
+# need a private file to keep their contents out of process arguments and xtrace.
+prepare-k8s-token-file() {
+  k8s_token_file=$1
+  [[ -n ${k8s_token_file} ]] && return 0
+  [[ -n ${K8S_TOKEN:+set} ]] || return 0
+
+  k8s_token_tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/ovnkube-token.XXXXXX") || return 1
+  trap 'rm -rf -- "${k8s_token_tmpdir}"' EXIT
+  k8s_token_file=${k8s_token_tmpdir}/token
+
+  (
+    set +x
+    umask 077
+    printf '%s' "${K8S_TOKEN}" > "${k8s_token_file}"
+  )
+}
 
 # certs and private keys for k8s and OVN
 k8s_cacert=${K8S_CACERT:-/var/run/secrets/kubernetes.io/serviceaccount/ca.crt}
@@ -1793,13 +1805,13 @@ ovnkube-controller-with-node() {
   echo "ssl_opts=${ssl_opts}"
 
   # Pass DPU Host cluster access credentials provided via environment variables in case of DPU
-  cluster_access_opts=""
+  local cluster_access_opts=()
   if [[ ${ovnkube_node_mode} == "dpu" ]]; then
-    [[ -n ${K8S_APISERVER} ]] && cluster_access_opts+="--k8s-apiserver=${K8S_APISERVER} "
-    [[ -n ${K8S_TOKEN} ]] && cluster_access_opts+="--k8s-token=${K8S_TOKEN} "
-    [[ -n ${K8S_TOKEN_FILE} ]] && cluster_access_opts+="--k8s-token-file=${K8S_TOKEN_FILE} "
-    [[ -n ${K8S_CACERT_DATA} ]] && cluster_access_opts+="--k8s-cacert-data=${K8S_CACERT_DATA} "
-    [[ -n ${K8S_CACERT} ]] && cluster_access_opts+="--k8s-cacert=${K8S_CACERT} "
+    prepare-k8s-token-file "${K8S_TOKEN_FILE:-}" || exit 1
+    [[ -n ${K8S_APISERVER} ]] && cluster_access_opts+=("--k8s-apiserver=${K8S_APISERVER}")
+    [[ -n ${k8s_token_file} ]] && cluster_access_opts+=("--k8s-token-file=${k8s_token_file}")
+    [[ -n ${K8S_CACERT_DATA} ]] && cluster_access_opts+=("--k8s-cacert-data=${K8S_CACERT_DATA}")
+    [[ -n ${K8S_CACERT} ]] && cluster_access_opts+=("--k8s-cacert=${K8S_CACERT}")
   fi
 
   echo "=============== ovnkube-controller-with-node --init-ovnkube-controller-with-node=========="
@@ -1865,7 +1877,7 @@ ovnkube-controller-with-node() {
     ${network_qos_enabled_flag} \
     ${ovn_enable_dnsnameresolver_flag} \
     ${ovn_disable_requestedchassis_flag} \
-    ${cluster_access_opts} \
+    "${cluster_access_opts[@]}" \
     ${ovn_allow_icmp_netpol_flag} \
     --cluster-subnets ${net_cidr} --k8s-service-cidr=${svc_cidr} \
     --export-ovs-metrics \
@@ -2635,8 +2647,15 @@ cleanup-ovn-node() {
   done
 
   echo "=============== time: $(date +%d-%m-%H:%M:%S:%N) cleanup-ovn-node --cleanup-node"
+  local token_file=${K8S_TOKEN_FILE:-}
+  if [[ -f /var/run/secrets/kubernetes.io/serviceaccount/token ]]; then
+    token_file=/var/run/secrets/kubernetes.io/serviceaccount/token
+  fi
+  prepare-k8s-token-file "${token_file}" || exit 1
+  local token_opts=()
+  [[ -n ${k8s_token_file} ]] && token_opts+=("--k8s-token-file=${k8s_token_file}")
   /usr/bin/ovnkube --cleanup-node ${K8S_NODE} --gateway-mode=${ovn_gateway_mode} ${ovn_gateway_opts} \
-    --k8s-token=${k8s_token} --k8s-apiserver=${K8S_APISERVER} --k8s-cacert=${k8s_cacert} \
+    "${token_opts[@]}" --k8s-apiserver=${K8S_APISERVER} --k8s-cacert=${k8s_cacert} \
     --loglevel=${ovnkube_loglevel} \
     --logfile /var/log/ovn-kubernetes/ovnkube.log \
     --ovn-config-namespace ${ovn_kubernetes_namespace}
